@@ -1,0 +1,18 @@
+# Environment configuration (contains secrets)
+.env
+.env.*
+!.env.example
+
+# Downloaded test results
+results/
+
+# Temporary files
+*.tmp
+*.log
+.DS_Store
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
