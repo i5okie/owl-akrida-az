@@ -1,4 +1,4 @@
-# Akrida Load Testing for Azure
+# Akrida Load Testing on Azure
 
 Load testing framework for DIDComm-based digital identity infrastructure using [owl-akrida](https://github.com/openwallet-foundation/owl-akrida) on Azure Container Instances.
 
