@@ -246,10 +246,9 @@ AKRIDA_SUBNET_PREFIX="10.0.4.0/28"   # CIDR for subnet (e.g., /28 = 16 IPs)
 **ACI Sizing:**
 
 ```bash
-ACI_SIZE="medium"  # small (1/2) | medium (2/4) | large (4/8) | custom
-# If custom:
-# ACI_CPU="4"
-# ACI_MEMORY="8"
+ACI_CPU="2"        # vCPU count (1-31)
+ACI_MEMORY="4"     # Memory in GB (1-240)
+# Guidelines: Light testing ~1/2, Moderate ~2/4, Heavy ~4/8
 ```
 
 **Test Configuration:**
@@ -416,6 +415,182 @@ open test-20250107-143022_stats.csv
 open test-20250107-143022.html
 ```
 
+## Distributed Load Testing (Clustering)
+
+For large-scale load testing beyond single container capacity, akrida supports distributed testing with multiple worker containers.
+
+### Why Use Clustering?
+
+- **Scale beyond limits:** Test with 5000+ concurrent users
+- **Distribute load:** Multiple workers generate load in parallel
+- **Cost-efficient:** Only use when needed, scale down after testing
+
+### Quick Start with Clustering
+
+**1. Enable in configuration:**
+
+```bash
+# Edit .env
+ENABLE_CLUSTERING="true"
+WORKER_COUNT="3"           # Deploy 3 workers
+WORKER_CPU="2"             # Each worker: 2 vCPU
+WORKER_MEMORY="4"          # Each worker: 4 GB
+```
+
+**2. Bootstrap cluster:**
+
+```bash
+./scripts/bootstrap.sh
+```
+
+Creates:
+- 1 master container (orchestration)
+- 3 worker containers (load generation)
+- All in same private subnet
+
+**3. Run tests (same as before):**
+
+```bash
+./scripts/run.sh test run locustMediatorMsg.py \
+  --users 1000 \
+  --spawn-rate 50 \
+  --duration 5m
+```
+
+Master automatically distributes load across workers!
+
+### How It Works
+
+**Architecture:**
+```
+Master (10.0.4.4) ← Worker 1 (10.0.4.5)
+      ↑           ← Worker 2 (10.0.4.6)
+      ↑           ← Worker 3 (10.0.4.7)
+```
+
+- **Master:** Orchestrates test, aggregates results
+- **Workers:** Generate load, report to master
+- **Communication:** Private IPs over TCP port 5557
+- **Results:** Master writes to Azure Files (single result set)
+
+### Sizing Recommendations
+
+| Target Users | Worker Count | Worker Size | Total Cost/hr |
+|--------------|--------------|-------------|---------------|
+| 100-500 | 2 | small | ~$0.36 |
+| 500-2000 | 3 | medium | ~$0.96 |
+| 2000-5000 | 5 | medium | ~$1.44 |
+| 5000+ | 8-10 | large | ~$4.00+ |
+
+**Tip:** Master can be smaller (doesn't generate load). Example:
+```bash
+ACI_CPU="1"                # Master: 1 vCPU
+ACI_MEMORY="2"             # Master: 2 GB
+WORKER_CPU="2"             # Workers: 2 vCPU each
+WORKER_MEMORY="4"          # Workers: 4 GB each
+```
+
+### Advanced Configuration
+
+#### LOCUST_EXPECT_WORKERS (Auto-configured)
+
+⚠️ **IMPORTANT:** Do NOT set `LOCUST_EXPECT_WORKERS` manually in your `.env` file!
+
+The bootstrap script automatically configures this variable:
+
+- When `ENABLE_CLUSTERING="true"`: Sets to `WORKER_COUNT` (e.g., "2")
+- When `ENABLE_CLUSTERING="false"`: Sets to empty (standalone mode)
+
+#### Why this matters
+
+- Setting it manually to an empty string causes locust to fail with: `error: argument --expect-workers: invalid int value: ''`
+- The bootstrap script ensures it's only set when needed and with the correct value
+
+#### Other Auto-configured Variables
+
+- `LOCUST_MODE`: Set to "master", "worker", or "standalone" by bootstrap
+- `MASTER_HOST`: Auto-discovered master IP for worker containers
+- `LOCUST_MASTER_BIND_HOST`: Master bind address (default: 0.0.0.0)
+- `LOCUST_MASTER_BIND_PORT`: Master-worker communication port (default: 5557)
+
+Leave these at their defaults in `.env` unless you have specific networking requirements.
+
+### Monitoring Cluster
+
+```bash
+# Monitor master (aggregated stats)
+./scripts/monitor.sh
+
+# Monitor specific worker
+./scripts/monitor.sh worker-1
+./scripts/monitor.sh worker-2
+./scripts/monitor.sh worker-3
+```
+
+**Master logs show:**
+- Worker connections: "Worker worker-1 connected"
+- Aggregated statistics
+- Test progress
+
+**Worker logs show:**
+- Connection status
+- Individual load generation
+- Local errors
+
+### Managing Clusters
+
+**Check status:**
+```bash
+# List all containers
+az container list -g {deployment}-{env}-akrida -o table
+
+# Get master IP
+az container show -g {rg} -n {deployment}-{env}-akrida-master \
+  --query "ipAddress.ip" -o tsv
+```
+
+**Cleanup:**
+```bash
+./scripts/cleanup.sh
+```
+
+Automatically detects and removes all cluster containers (master + all workers).
+
+### Troubleshooting
+
+**Issue: Workers not connecting**
+
+Check master logs for worker connections:
+```bash
+az container logs -g {rg} -n {deployment}-{env}-akrida-master | grep -i worker
+```
+
+Should see: "Worker worker-1 connected", "Worker worker-2 connected", etc.
+
+**Issue: Lower than expected throughput**
+
+1. Verify all workers connected (check master logs)
+2. Check worker CPU/memory usage
+3. Ensure workers have adequate sizing
+4. Increase worker count
+
+**See [clustering-plan.md](clustering-plan.md) for detailed troubleshooting.**
+
+### Disabling Clustering
+
+To return to single instance mode:
+
+```bash
+# Edit .env
+ENABLE_CLUSTERING="false"
+
+# Cleanup existing cluster
+./scripts/cleanup.sh
+
+# Deploy single instance
+./scripts/bootstrap.sh
+```
+
 ## Advanced Usage
 
 ### Custom Test Scenarios
@@ -482,16 +657,6 @@ cp .env .env.issuer
 vim .env.issuer  # Set DEPLOYMENT_NAME="issuer-perf"
 ENV_FILE=.env.issuer ./scripts/bootstrap.sh
 ```
-
-### Distributed Testing (Future)
-
-Currently single ACI container. Future enhancement will support:
-
-- Master ACI + worker ACIs
-- Massive scale (thousands of concurrent users)
-- Automatic scaling
-
-See [design-doc.md](design-doc.md) Phase 3 for roadmap.
 
 ## Security Considerations
 

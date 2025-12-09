@@ -72,28 +72,50 @@ echo ""
 echo "Setting Azure subscription context..."
 azr account set --subscription "$SUBSCRIPTION_ID"
 
-# Step 1: Delete ACI container
+# Step 1: Delete ACI container(s)
 echo ""
-echo "[1/3] Cleaning up ACI container..."
-if azq container show -g "$AKRIDA_RG" -n "$AKRIDA_ACI_NAME" -o none; then
-  if confirm "Delete ACI container '${AKRIDA_ACI_NAME}'?"; then
-    echo "Deleting ACI container..."
-    azr container delete -g "$AKRIDA_RG" -n "$AKRIDA_ACI_NAME" --yes -o none
-    echo "✓ Deleted ACI container: ${AKRIDA_ACI_NAME}"
+echo "[1/4] Cleaning up ACI container(s)..."
 
+# Find all akrida containers (handles both single instance and cluster mode)
+CONTAINERS=$(azq container list -g "$AKRIDA_RG" \
+  --query "[?starts_with(name, '${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-')].name" -o tsv 2>/dev/null || echo "")
+
+if [[ -z "$CONTAINERS" ]]; then
+  echo "✓ No akrida containers found (already deleted or never created)"
+else
+  CONTAINER_COUNT=$(echo "$CONTAINERS" | wc -l | tr -d ' ')
+  echo "Found ${CONTAINER_COUNT} container(s):"
+  echo "$CONTAINERS" | sed 's/^/  - /'
+  echo ""
+
+  # Detect if this is a cluster deployment
+  if echo "$CONTAINERS" | grep -q "${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-master"; then
+    echo "Detected cluster deployment (master + workers)"
+  else
+    echo "Detected single instance deployment"
+  fi
+
+  if confirm "Delete all ${CONTAINER_COUNT} container(s)?"; then
+    echo "Deleting containers..."
+    while IFS= read -r container; do
+      if [[ -n "$container" ]]; then
+        echo "  Deleting: ${container}"
+        azr container delete -g "$AKRIDA_RG" -n "$container" --yes -o none
+      fi
+    done <<< "$CONTAINERS"
+
+    echo "✓ Deleted ${CONTAINER_COUNT} container(s)"
     echo "Waiting 10 seconds for cleanup..."
     sleep 10
   else
-    echo "Keeping ACI container. Exiting."
+    echo "Keeping containers. Exiting."
     exit 0
   fi
-else
-  echo "✓ ACI container not found (already deleted or never created)"
 fi
 
 # Step 2: Delete storage account (optional)
 echo ""
-echo "[2/3] Storage account cleanup..."
+echo "[2/4] Storage account cleanup..."
 if azq storage account show -n "$STORAGE_ACCOUNT_NAME" -g "$STORAGE_RG" -o none; then
   if [[ -n "$DELETE_STORAGE" ]]; then
     # Non-interactive mode
@@ -205,7 +227,12 @@ echo "Cleanup Complete!"
 echo "=================================================="
 echo ""
 echo "Summary:"
-echo "  - ACI container deleted: ${AKRIDA_ACI_NAME}"
+if [[ -n "$CONTAINERS" ]]; then
+  echo "  - Containers deleted:"
+  echo "$CONTAINERS" | sed 's/^/      /'
+else
+  echo "  - No containers to delete"
+fi
 if azq storage account show -n "$STORAGE_ACCOUNT_NAME" -g "$STORAGE_RG" -o none; then
   echo "  - Storage account preserved: ${STORAGE_ACCOUNT_NAME}"
   echo "    To download results before final cleanup:"

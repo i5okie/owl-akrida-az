@@ -30,15 +30,7 @@ source "$ENV_FILE"
 : "${ENVIRONMENT:?ENVIRONMENT not set}"
 : "${SUBSCRIPTION_ID:?SUBSCRIPTION_ID not set}"
 
-# Derived variables
-AKRIDA_RG="${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida"
-AKRIDA_ACI_NAME="${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-aci"
-STORAGE_ACCOUNT_NAME="${STORAGE_ACCOUNT_NAME:-akrida${SUBSCRIPTION_ID:0:8}}"
-STORAGE_RG="${STORAGE_RG:-${AKRIDA_RG}}"
-SCENARIOS_SHARE="${SCENARIOS_SHARE:-akrida-scenarios}"
-RESULTS_SHARE="${RESULTS_SHARE:-akrida-results}"
-
-# Helper functions
+# Helper functions (define before using them)
 azr() {
   az "$@" --only-show-errors
 }
@@ -46,6 +38,30 @@ azr() {
 azq() {
   az "$@" --only-show-errors 2> /dev/null || return 1
 }
+
+# Derived variables
+AKRIDA_RG="${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida"
+AKRIDA_MASTER_NAME="${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-master"
+AKRIDA_ACI_NAME="${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-aci"
+STORAGE_ACCOUNT_NAME="${STORAGE_ACCOUNT_NAME:-akrida${SUBSCRIPTION_ID:0:8}}"
+STORAGE_RG="${STORAGE_RG:-${AKRIDA_RG}}"
+SCENARIOS_SHARE="${SCENARIOS_SHARE:-akrida-scenarios}"
+RESULTS_SHARE="${RESULTS_SHARE:-akrida-results}"
+
+# Detect clustering mode (check if master container exists)
+CLUSTER_MODE=false
+CONTAINER_NAME="$AKRIDA_ACI_NAME"
+ACTUAL_WORKER_COUNT=0
+if azq container show -g "$AKRIDA_RG" -n "$AKRIDA_MASTER_NAME" -o none 2>/dev/null; then
+  CLUSTER_MODE=true
+  CONTAINER_NAME="$AKRIDA_MASTER_NAME"
+
+  # Count actual worker containers deployed
+  ACTUAL_WORKER_COUNT=$(azq container list -g "$AKRIDA_RG" \
+    --query "[?starts_with(name, '${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-worker-')]|length(@)" -o tsv 2>/dev/null || echo "0")
+
+  echo "[INFO] Detected cluster mode with ${ACTUAL_WORKER_COUNT} worker(s)" >&2
+fi
 
 show_usage() {
   cat << EOF
@@ -56,6 +72,7 @@ Usage:
   $0 test run <scenario> [options]       - Run a test scenario
   $0 test list                           - List available test scenarios
   $0 test stop                           - Stop running test
+  $0 test status                         - Show cluster status (if clustering enabled)
 
 Examples:
   $0 test list
@@ -63,6 +80,7 @@ Examples:
   $0 read
   $0 read test-20250107-143022
   $0 test stop
+  $0 test status
 
 Test run options:
   --users <N>         Number of concurrent users (default: ${DEFAULT_USERS:-10})
@@ -270,13 +288,18 @@ cmd_test_run() {
   echo "Users:          ${USERS}"
   echo "Spawn rate:     ${SPAWN_RATE} users/sec"
   echo "Duration:       ${RUN_TIME}"
+  if [[ "$CLUSTER_MODE" == "true" ]]; then
+    echo "Mode:           Cluster (master + workers)"
+  else
+    echo "Mode:           Single instance"
+  fi
   echo "=================================================="
 
   # Set Azure subscription context
   azr account set --subscription "$SUBSCRIPTION_ID"
 
   # Check if container exists
-  if ! azq container show -g "$AKRIDA_RG" -n "$AKRIDA_ACI_NAME" -o none; then
+  if ! azq container show -g "$AKRIDA_RG" -n "$CONTAINER_NAME" -o none; then
     echo "ERROR: ACI container not found. Run ./scripts/bootstrap.sh first." >&2
     exit 1
   fi
@@ -289,6 +312,18 @@ cmd_test_run() {
   # owl-akrida runs from /load-agent directory with scenarios in locust-files/
   # Azure CLI handles quote escaping, so just build the command normally
   LOCUST_CMD="locust --headless"
+
+  # Add --master flag in cluster mode so workers can connect
+  if [[ "$CLUSTER_MODE" == "true" ]]; then
+    LOCUST_CMD+=" --master"
+    LOCUST_CMD+=" --master-bind-host 0.0.0.0"
+    LOCUST_CMD+=" --master-bind-port 5557"
+    # Use actual deployed worker count
+    if [[ "$ACTUAL_WORKER_COUNT" -gt 0 ]]; then
+      LOCUST_CMD+=" --expect-workers ${ACTUAL_WORKER_COUNT}"
+    fi
+  fi
+
   LOCUST_CMD+=" -f locust-files/${scenario}"
   LOCUST_CMD+=" --csv /mnt/results/${RESULT_PREFIX}"
   LOCUST_CMD+=" --html /mnt/results/${RESULT_PREFIX}.html"
@@ -300,15 +335,82 @@ cmd_test_run() {
   [[ -n "${MEDIATION_URL:-}" ]] && LOCUST_CMD+=" --host ${MEDIATION_URL}"
 
   echo ""
-  echo "Executing test in ACI container..."
   echo "Command: locust --headless -f locust-files/${scenario} -u ${USERS} -r ${SPAWN_RATE} -t ${RUN_TIME}"
   echo ""
 
-  # Execute command in container
-  azr container exec \
-    --resource-group "$AKRIDA_RG" \
-    --name "$AKRIDA_ACI_NAME" \
-    --exec-command "$LOCUST_CMD"
+  if [[ "$CLUSTER_MODE" == "true" ]]; then
+    echo "Starting master container (will wait for workers)..."
+
+    # Get master IP for worker connections
+    MASTER_IP=$(azq container show -g "$AKRIDA_RG" -n "$CONTAINER_NAME" --query "ipAddress.ip" -o tsv)
+    echo "Master IP: ${MASTER_IP}"
+
+    # Start master in background - it will wait for workers to connect
+    azr container exec \
+      --resource-group "$AKRIDA_RG" \
+      --name "$CONTAINER_NAME" \
+      --exec-command "$LOCUST_CMD" &
+    MASTER_PID=$!
+
+    # Wait for master to bind to port 5557
+    echo "Waiting 10 seconds for master to start listening..."
+    sleep 10
+
+    echo ""
+    echo "Starting workers..."
+
+    # Start workers in parallel using the wrapper script created at bootstrap
+    WORKER_PIDS=()
+    for i in $(seq 1 "$ACTUAL_WORKER_COUNT"); do
+      WORKER_NAME="${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-worker-${i}"
+      # Call the script directly - az container exec doesn't handle nested bash well
+      WORKER_CMD="/tmp/start-worker.sh ${MASTER_IP} 5557 ${scenario}"
+
+      echo "  Starting worker ${i}/${ACTUAL_WORKER_COUNT}: ${WORKER_NAME}"
+      azr container exec \
+        --resource-group "$AKRIDA_RG" \
+        --name "$WORKER_NAME" \
+        --exec-command "$WORKER_CMD" &
+      WORKER_PIDS+=($!)
+
+      # Small delay to avoid Azure CLI threading issues when starting multiple execs in parallel
+      sleep 0.5
+    done
+
+    # Wait for all worker start commands to complete (not the master)
+    for pid in "${WORKER_PIDS[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+
+    echo ""
+    echo "Workers started. Waiting 5 seconds for connections..."
+    sleep 5
+
+    echo ""
+    echo "Verifying worker processes..."
+    for i in $(seq 1 "$ACTUAL_WORKER_COUNT"); do
+      WORKER_NAME="${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-worker-${i}"
+      # Check if worker log file was created (indicates worker started)
+      if azq container exec -g "$AKRIDA_RG" -n "$WORKER_NAME" --exec-command "test -f /tmp/worker.log" >/dev/null 2>&1; then
+        echo "  ✓ Worker ${i} started (log file exists)"
+      else
+        echo "  ✗ Worker ${i} may not have started (no log file)"
+      fi
+    done
+
+    echo ""
+    echo "Test running on master with workers. Waiting for completion..."
+
+    # Wait for master to complete the test
+    wait "$MASTER_PID" 2>/dev/null || true
+  else
+    echo "Executing test in ACI container..."
+    # Execute command in container (standalone mode)
+    azr container exec \
+      --resource-group "$AKRIDA_RG" \
+      --name "$CONTAINER_NAME" \
+      --exec-command "$LOCUST_CMD"
+  fi
 
   echo ""
   echo "=================================================="
@@ -333,21 +435,70 @@ cmd_test_stop() {
   azr account set --subscription "$SUBSCRIPTION_ID"
 
   # Check if container exists
-  if ! azq container show -g "$AKRIDA_RG" -n "$AKRIDA_ACI_NAME" -o none; then
+  if ! azq container show -g "$AKRIDA_RG" -n "$CONTAINER_NAME" -o none; then
     echo "ERROR: ACI container not found" >&2
     exit 1
   fi
 
-  echo "Stopping test by restarting container..."
+  if [[ "$CLUSTER_MODE" == "true" ]]; then
+    echo "Stopping test by restarting master container..."
+  else
+    echo "Stopping test by restarting container..."
+  fi
+
   azr container restart \
     --resource-group "$AKRIDA_RG" \
-    --name "$AKRIDA_ACI_NAME" \
+    --name "$CONTAINER_NAME" \
     -o none
 
   echo "✓ Container restarted"
   echo ""
   echo "Note: The container will restart with the default startup command."
   echo "Any running test has been interrupted."
+}
+
+# Subcommand: test status
+cmd_test_status() {
+  echo "=================================================="
+  echo "Cluster Status"
+  echo "=================================================="
+
+  # Set Azure subscription context
+  azr account set --subscription "$SUBSCRIPTION_ID"
+
+  if [[ "$CLUSTER_MODE" != "true" ]]; then
+    echo "Not running in cluster mode"
+    echo ""
+    echo "Single instance container:"
+    azr container show -g "$AKRIDA_RG" -n "$AKRIDA_ACI_NAME" \
+      --query "{Name:name, State:instanceView.state, IP:ipAddress.ip}" -o table
+    return 0
+  fi
+
+  echo ""
+  echo "Master Container:"
+  azr container show -g "$AKRIDA_RG" -n "$AKRIDA_MASTER_NAME" \
+    --query "{Name:name, State:instanceView.state, IP:ipAddress.ip}" -o table
+
+  echo ""
+  echo "Worker Containers:"
+  # List all worker containers matching the pattern
+  WORKERS=$(azr container list -g "$AKRIDA_RG" \
+    --query "[?starts_with(name, '${DEPLOYMENT_NAME}-${ENVIRONMENT}-akrida-worker-')].{Name:name, State:instanceView.state, IP:ipAddress.ip}" -o table)
+
+  if [[ -z "$WORKERS" || "$WORKERS" == "[]" ]]; then
+    echo "  No workers found"
+  else
+    echo "$WORKERS"
+  fi
+
+  echo ""
+  echo "To view master logs:"
+  echo "  ./scripts/monitor.sh"
+  echo ""
+  echo "To view worker logs:"
+  echo "  ./scripts/monitor.sh worker-1"
+  echo "  ./scripts/monitor.sh worker-2"
 }
 
 # Main command router
@@ -370,6 +521,9 @@ case "$COMMAND" in
         ;;
       stop)
         cmd_test_stop
+        ;;
+      status)
+        cmd_test_status
         ;;
       *)
         show_usage
