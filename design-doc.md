@@ -182,8 +182,9 @@ Configuration is stored in `.env` file with the following categories:
 - `SUBSCRIPTION_ID`, `LOCATION`: Azure basics
 
 **2. ACI Sizing**
-- `ACI_SIZE`: small | medium | large | custom
-- `ACI_CPU`, `ACI_MEMORY`: Used when `ACI_SIZE=custom`
+- `ACI_CPU`: vCPU count (1-31, >4 requires quota increase)
+- `ACI_MEMORY`: Memory in GB (1-240, >16 requires quota increase)
+- Guidelines: Light testing ~1/2, Moderate ~2/4, Heavy ~4/8
 
 **3. Container Image**
 - `USE_CUSTOM_IMAGE`: true | false
@@ -439,6 +440,193 @@ DELETE_STORAGE=true DELETE_RG=true ./scripts/cleanup.sh
 - Consistent with runner infrastructure
 - Access via `az container logs` and `az container exec` (no SSH needed)
 
+## Distributed Testing (Clustering)
+
+### Overview
+
+Akrida supports distributed load testing through Locust's native master-worker architecture. This enables horizontal scaling beyond single-container limits by deploying multiple worker containers that distribute load generation.
+
+**Use Cases:**
+- Large-scale testing (5000+ concurrent users)
+- Overcoming single-container resource limits
+- Distributing load generation across multiple compute nodes
+
+### Architecture
+
+**Deployment Pattern: Separate Container Groups**
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│ VNet Subnet: akrida-subnet (10.0.4.0/28)                        │
+│                                                                 │
+│  ┌─────────────────────────────────────────┐                    │
+│  │ Master Container Group                  │                    │
+│  │  Name: {deployment}-{env}-akrida-master │                    │
+│  │  IP: 10.0.4.4                           │                    │
+│  │  Port: 5557 (worker connections)        │                    │
+│  │  Mounts: Azure Files (results)          │                    │
+│  └─────────────────────────────────────────┘                    │
+│                       ▲                                         │
+│                       │ TCP:5557                                │
+│          ┌────────────┼────────────┐                            │
+│          │            │            │                            │
+│  ┌───────▼──────┐ ┌──▼──────────┐ ┌▼──────────────┐             │
+│  │ Worker 1     │ │ Worker 2    │ │ Worker N      │             │
+│  │ IP: 10.0.4.5 │ │ IP:10.0.4.6 │ │ IP: 10.0.4.X  │             │
+│  └──────────────┘ └─────────────┘ └───────────────┘             │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Components:**
+
+1. **Master Container**
+   - Orchestrates test execution
+   - Aggregates results from all workers
+   - Writes results to Azure Files
+   - Listens on port 5557 for worker connections
+   - Command: `locust --master --headless --master-bind-host 0.0.0.0`
+
+2. **Worker Containers**
+   - Generate load (simulate users)
+   - Execute test scenarios
+   - Report statistics to master
+   - Connect to master via private IP
+   - Command: `locust --worker --master-host <MASTER_IP>`
+
+3. **Communication**
+   - Workers connect to master via TCP port 5557
+   - All communication over private VNet (no public IPs)
+   - Master distributes user load evenly across workers
+   - Workers stream results to master in real-time
+
+### Configuration
+
+Enable clustering in `.env`:
+
+```bash
+# Enable clustering
+ENABLE_CLUSTERING="true"
+
+# Number of workers
+WORKER_COUNT="3"
+
+# Worker sizing
+WORKER_CPU="2"        # vCPU per worker
+WORKER_MEMORY="4"     # GB per worker
+```
+
+### Sizing Guidelines
+
+**Note:** Akrida agents are CPU-intensive (~100 millicores per agent). These are not typical users, but agents sending messages rapidly.
+
+| Target Agents | Master Size | Worker Size | Worker Count | Total vCPU | Agents/Worker |
+|---------------|-------------|-------------|--------------|------------|---------------|
+| ~30 agents | 1 vCPU, 2 GB | 1 vCPU, 2 GB | 2 | 3 | ~10-15 |
+| ~80 agents | 2 vCPU, 4 GB | 2 vCPU, 4 GB | 3 | 8 | ~25-30 |
+| ~120 agents | 2 vCPU, 4 GB | 2 vCPU, 4 GB | 5 | 12 | ~20-25 |
+| ~360 agents | 4 vCPU, 8 GB | 4 vCPU, 8 GB | 8 | 36 | ~40-50 |
+
+### Network Requirements
+
+**Subnet Sizing:**
+- Minimum: /28 (16 IPs) → 1 master + up to 10 workers
+- Recommended: /27 (32 IPs) → 1 master + up to 26 workers
+- Azure reserves 5 IPs per subnet
+
+**Connectivity:**
+- All containers deployed to same delegated subnet
+- Container groups communicate via private IPs
+- No firewall rules needed (same subnet)
+- Network profile reused across all containers
+
+### Deployment
+
+Clustering is auto-configured at bootstrap:
+
+```bash
+# Enable in .env
+ENABLE_CLUSTERING="true"
+WORKER_COUNT="3"
+
+# Run bootstrap
+./scripts/bootstrap.sh
+```
+
+**Bootstrap process:**
+1. Validates configuration (WORKER_COUNT >= 1)
+2. Deploys master container to subnet
+3. Retrieves master private IP
+4. Deploys N worker containers in parallel
+5. Workers auto-connect to master IP
+6. Waits for all workers to connect
+
+### Test Execution
+
+Tests run identically in both modes:
+
+```bash
+./scripts/run.sh test run locustMediatorMsg.py --users 1000 --duration 5m
+```
+
+**In cluster mode:**
+- Command executed on master container
+- Master distributes 1000 users across all workers
+- Each worker generates proportional load
+- Master aggregates results from all workers
+- Results written to Azure Files (single file set)
+
+### Monitoring
+
+```bash
+# Monitor master
+./scripts/monitor.sh
+
+# Monitor specific worker
+./scripts/monitor.sh worker-1
+./scripts/monitor.sh worker-2
+```
+
+**Master logs show:**
+- Worker connection events
+- Aggregated statistics
+- Test progress
+
+**Worker logs show:**
+- Connection to master
+- Local load generation
+- Individual errors
+
+### Cost Analysis
+
+**Pricing:** ~$0.10/vCPU/hour + ~$0.01/GB-memory/hour (Canada Central)
+
+| Configuration | vCPU | Memory | Cost/hour |
+|---------------|------|--------|-----------|
+| Single medium | 2 | 4 GB | $0.24 |
+| 1M + 2W (medium) | 6 | 12 GB | $0.72 |
+| 1M + 5W (medium) | 12 | 24 GB | $1.44 |
+| 1M + 10W (large) | 44 | 88 GB | $5.28 |
+
+**Cost Optimization:**
+- Use `RESTART_POLICY="Never"` for one-shot tests
+- Delete cluster after testing (cleanup.sh)
+- Master can be smaller size (doesn't generate load)
+
+### Troubleshooting
+
+**Workers not connecting:**
+1. Check master IP assigned: `az container show ... --query "ipAddress.ip"`
+2. Verify workers in same subnet
+3. Check master logs for connection attempts
+4. Ensure port 5557 not blocked
+
+**Uneven load distribution:**
+1. Verify all workers connected (check master logs)
+2. Check worker CPU/memory sufficient
+3. Ensure consistent worker sizing
+
+**See [clustering-plan.md](clustering-plan.md) for detailed troubleshooting guide.**
+
 ## Limitations & Constraints
 
 ### Current Limitations
@@ -447,18 +635,18 @@ DELETE_STORAGE=true DELETE_RG=true ./scripts/cleanup.sh
    - **Impact**: Keys stored in ACI environment (secure but not ideal)
    - **Future**: Investigate Azure Files SMB with managed identity
 
-2. **No Distributed Testing**: Current implementation single ACI container
-   - **Future Enhancement**: Master + worker ACI containers for large-scale testing
-
-3. **Manual Test Execution**: Tests triggered via `run.sh` command
+2. **Manual Test Execution**: Tests triggered via `run.sh` command
    - **Future Enhancement**: GitHub Actions workflow for scheduled/automated tests
 
-4. **No Built-in Metrics**: Results stored as files, no dashboarding
+3. **No Built-in Metrics**: Results stored as files, no dashboarding
    - **Future Enhancement**: Integrate with Azure Monitor, Grafana
 
-5. **Built-in Scenarios Only**: Using pre-built owl-akrida image
+4. **Built-in Scenarios Only**: Using pre-built owl-akrida image
    - **Impact**: Custom scenarios require building custom image
    - **Workaround**: Fork owl-akrida, add scenarios, build custom image
+
+5. **Single-Region Clustering**: Workers deployed to same region as master
+   - **Future Enhancement**: Multi-region distributed testing
 
 ### Azure Constraints
 
@@ -491,9 +679,10 @@ DELETE_STORAGE=true DELETE_RG=true ./scripts/cleanup.sh
    - Automated result collection and analysis
    - Slack/Teams notifications on completion
 
-2. **Distributed Testing**
-   - Master ACI + worker ACIs for massive scale
-   - Automatic scaling based on test parameters
+2. **Advanced Distributed Testing** ✅ Basic clustering implemented
+   - Multi-region distributed testing (workers across regions)
+   - Dynamic auto-scaling based on test load
+   - Geographic load distribution patterns
 
 3. **Results Visualization**
    - Parse CSV results into Azure Monitor metrics
